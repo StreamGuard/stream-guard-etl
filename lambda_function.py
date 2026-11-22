@@ -13,6 +13,10 @@ Layout no bucket:
     gold/<empresa>/atual/...                                        (sobrescrita)
     gold/<empresa>/historico/<dia>/...                              (5 min, um dia por pasta)
     estado/processamento.json                                       (ponto de retomada)
+    datalake/qualidade.json                                         (a cada execução: rejeições e últimas execuções)
+    datalake/inventario.json                                        (a cada hora: volume por camada, empresa e servidor)
+
+Os dois arquivos de datalake/ destinam-se ao consumo pelo backend da dashboard Data Lake.
 """
 import io
 import json
@@ -34,6 +38,13 @@ HORAS_ATUAL_PROCESSOS = 6
 DIAS_RESUMO_1H = 7
 DIAS_RESUMO_6H = 30
 MARGEM_SEGUNDOS = 120         # recua o ponto de retomada; reprocessar um lote não duplica nada
+ARQUIVO_QUALIDADE = "datalake/qualidade.json"
+ARQUIVO_INVENTARIO = "datalake/inventario.json"
+EXECUCOES_GUARDADAS = 20      # últimas execuções em qualidade.json
+DIAS_QUALIDADE = 90           # dias de contadores em qualidade.json (e de crescimento no inventário)
+INVENTARIO_MINUTOS = 60       # de quanto em quanto tempo o inventário é refeito
+TOLERANCIA_INVENTARIO = 2     # minutos: a Lambda roda a cada 5, então 58 min já conta como "uma hora"
+GB = 1024 ** 3                # unidade em que o S3 cobra
 
 
 # ---------------------------------------------------------------- acesso ao S3
@@ -88,6 +99,16 @@ def ler_csv_s3(s3, bucket, chave):
     return pd.read_csv(io.BytesIO(corpo), encoding="utf-8-sig")
 
 
+def servidor_do_caminho(chave):
+    """Id do servidor em bronze/<empresa>/monitoramento_v2_<id>/... ou processos_<id>/...; None se não houver."""
+    achado = re.search(r"/(?:monitoramento_v2|processos)_(\d+)/", chave)
+    return achado.group(1) if achado else None
+
+
+def iso_z(momento):
+    return momento.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 # ---------------------------------------------------------------- datas
 def inicio_da_janela(timestamps, minutos):
     datas = pd.to_datetime(timestamps, format=FORMATO_DATA, errors="coerce")
@@ -99,8 +120,13 @@ def dias_utc(agora, quantidade):
 
 
 # ---------------------------------------------------------------- Bronze -> dados tratados
-def ler_lote(s3, bucket, marcador, qualidade, contagem, empresa, nome_lote):
-    """Lê os CSVs de um lote e devolve {'metricas': [...], 'processos': [...]} já tratados."""
+def ler_lote(s3, bucket, marcador, qualidade, contagem, empresa, nome_lote, contar=True):
+    """Lê os CSVs de um lote e devolve {'metricas': [...], 'processos': [...]} já tratados.
+
+    contar=False: o lote já entrou nos contadores de qualidade.json em uma execução anterior
+    (a margem de retomada faz a mesma execução ler o lote duas vezes); ele é tratado igual,
+    só não é contado de novo.
+    """
     partes = {"metricas": [], "processos": []}
     if type(marcador.get("empresa_id")) is not int or str(marcador["empresa_id"]) != empresa:
         raise ValueError("Empresa do marcador difere do caminho")
@@ -129,6 +155,10 @@ def ler_lote(s3, bucket, marcador, qualidade, contagem, empresa, nome_lote):
         arquivos.append((chave, categoria, corpo.decode("utf-8-sig")))
     # Nenhuma parte do lote é incorporada antes de conferir todos os objetos.
     for chave, categoria, texto in arquivos:
+        if contar:
+            contagem.setdefault("arquivos_contados", set()).add(chave)
+        contador_servidor = contagem.setdefault("servidores", {}).setdefault(
+            servidor_do_caminho(chave) or "desconhecido", {"lidas": 0, "rejeitadas_tratamento": 0}) if contar else None
         for brutos in ler_bronze(io.StringIO(texto, newline=""), categoria, chave, qualidade,
                                  contagem["arquivos"], TAMANHO_BLOCO):
             ids = pd.to_numeric(brutos["servidor_id"], errors="coerce")
@@ -138,11 +168,13 @@ def ler_lote(s3, bucket, marcador, qualidade, contagem, empresa, nome_lote):
             tratados = transformar_quadro(brutos, categoria, qualidade)
             contagem["lidas"] += len(brutos)
             contagem["rejeitadas_tratamento"] += len(qualidade) - antes
+            if contador_servidor is not None:
+                contador_servidor["lidas"] += len(brutos)
+                contador_servidor["rejeitadas_tratamento"] += len(qualidade) - antes
             if not tratados.empty:
                 partes[categoria].append(tratados)
         contagem["arquivos"] += 1
     return partes
-
 
 
 def tipar(quadro, categoria):
@@ -241,7 +273,6 @@ def recortar(quadro, horas, agora):
     return quadro.loc[(datas >= referencia - pd.Timedelta(hours=horas)) & (datas <= referencia)]
 
 
-
 def ler_historico(s3, bucket, empresa, arquivo, dias, em_memoria):
     """Junta os resumos de 5 min dos dias pedidos; usa o que acabou de ser calculado, sem reler."""
     partes = []
@@ -292,7 +323,6 @@ def atualizar_gold(s3, bucket, empresa, dados_dia, janela, agora):
                     recortar(processos, HORAS_ATUAL_PROCESSOS, agora).sort_values(["servidor_id", "inicio_periodo", "pid"]))
 
 
-
 # ---------------------------------------------------------------- limpeza
 def apagar_prefixo(s3, bucket, prefixo):
     objetos, _ = listar(s3, bucket, prefixo)
@@ -316,26 +346,42 @@ def lotes_novos(s3, bucket, ate, agora, dias_busca):
     """Marcadores de lote (por empresa) concluídos desde a última execução."""
     _, pastas = listar(s3, bucket, "bronze/", "/")
     empresas = sorted(p.split("/")[1] for p in pastas if re.fullmatch(r"bronze/\d+/", p))
-    novos = {e: [] for e in empresas}
+    novos = {e: {} for e in empresas}   # {empresa: {chave do marcador: LastModified}}
     for empresa in empresas:
         quantidade = max(dias_busca, (agora.date() - ate.date()).days + 1) if ate is not None else dias_busca
         for dia in dias_utc(agora, quantidade):
             objetos, _ = listar(s3, bucket, f"bronze/{empresa}/lotes-concluidos/{dia}/")
             for objeto in objetos:
                 if objeto["Key"].endswith(".json") and (ate is None or objeto["LastModified"] >= ate):
-                    novos[empresa].append(objeto["Key"])
+                    novos[empresa][objeto["Key"]] = objeto["LastModified"]
     return novos
 
 
-def processar_empresa(s3, bucket, empresa, marcadores, janela, qualidade, contagem, agora):
-    """Lotes da empresa -> Silver dos dias afetados -> Gold. Devolve a pasta de dias alterados."""
+def processar_empresa(s3, bucket, empresa, marcadores, janela, qualidade, contagem, agora, contado=None):
+    """Lotes da empresa -> Silver dos dias afetados -> Gold.
+
+    marcadores: {chave: LastModified}. contado: (instante, chaves) do último lote já contado em
+    qualidade.json; o que veio antes do instante já foi contado, e no próprio instante (o S3 só
+    guarda segundos) valem as chaves. contagem["contados_ate"] e ["chaves_no_limite"] devolvem o novo limite.
+    """
     partes = {"metricas": [], "processos": []}
+    limite, chaves_no_limite = contado if contado else (None, set())
     for chave in sorted(marcadores):
+        modificado = marcadores.get(chave) if isinstance(marcadores, dict) else None
+        contar = (limite is None or modificado is None or modificado > limite
+                  or (modificado == limite and chave not in chaves_no_limite))
         marcador = json.loads(ler_bytes(s3, bucket, chave))
-        lote = ler_lote(s3, bucket, marcador, qualidade, contagem, empresa, chave.rsplit("/", 1)[-1][:-5])
+        lote = ler_lote(s3, bucket, marcador, qualidade, contagem, empresa, chave.rsplit("/", 1)[-1][:-5], contar)
         for categoria in partes:
             partes[categoria] += lote[categoria]
         contagem["lotes"] += 1
+        if contar:
+            contagem["lotes_contados"] = contagem.get("lotes_contados", 0) + 1
+            if modificado is not None:
+                if contagem.get("contados_ate") is None or modificado > contagem["contados_ate"]:
+                    contagem["contados_ate"], contagem["chaves_no_limite"] = modificado, {chave}
+                elif modificado == contagem["contados_ate"]:
+                    contagem["chaves_no_limite"].add(chave)
 
     dados_dia = {}
     for categoria, colunas in (("metricas", CAMPOS_METRICAS), ("processos", CAMPOS_PROCESSOS)):
@@ -364,6 +410,164 @@ def gravar_rejeitados(s3, bucket, execucao, qualidade_por_empresa):
         gravar(s3, bucket, f"silver/qualidade/{execucao}/{empresa}/rejeitados.csv", texto, "text/csv")
 
 
+# ---------------------------------------------------------------- datalake/qualidade.json
+MOTIVOS = (  # (começa com / contém, nome mostrado na dashboard): evita um motivo diferente por valor
+    ("Cabeçalho incompatível", "Cabeçalho incompatível"),
+    ("Quantidade de campos", "Quantidade de campos diferente do cabeçalho"),
+    ("Valores diferentes para a mesma identidade", "Registro duplicado com valores diferentes"),
+    ("Linha sem nenhuma medição", "Linha sem nenhuma medição"),
+    ("Nome ou estado do processo vazio", "Nome ou estado do processo vazio"),
+    ("Percentual geral acima de 100", "Percentual acima de 100"),
+    ("does not match format", "Data/hora inválida"),
+    ("unconverted data", "Data/hora inválida"),
+    ("Inteiro menor que", "Número inteiro inválido"),
+    ("invalid literal for int", "Número inteiro inválido"),
+    ("Número inválido", "Número inválido"),
+    ("could not convert string to float", "Número inválido"),
+)
+
+
+def normalizar_motivo(motivo):
+    motivo = str(motivo)
+    for trecho, nome in MOTIVOS:
+        if trecho in motivo:
+            return nome
+    return "Outro motivo"
+
+
+def ler_json_ou_vazio(s3, bucket, chave):
+    """Arquivo ausente ou ilegível vira {}: os contadores recomeçam em vez de travar a ETL."""
+    try:
+        atual = ler_json(s3, bucket, chave)
+    except ValueError:
+        return {}
+    return atual if isinstance(atual, dict) else {}
+
+
+def somar_empresa(acumulado, contagem, qualidade):
+    """Soma, por servidor, as linhas contadas de uma empresa (só os arquivos que ainda não tinham sido contados)."""
+    contados = contagem.get("arquivos_contados", set())
+    for servidor, c in contagem.get("servidores", {}).items():
+        item = acumulado.setdefault(servidor, {"validas": 0, "rejeitadas": 0, "motivos": {}})
+        item["validas"] += max(c["lidas"] - c["rejeitadas_tratamento"], 0)
+    linhas_rejeitadas = set()
+    for rejeicao in qualidade:
+        identidade = (rejeicao["origem"], rejeicao["linha"])
+        if rejeicao["origem"] not in contados or identidade in linhas_rejeitadas:
+            continue
+        linhas_rejeitadas.add(identidade)
+        servidor = servidor_do_caminho(rejeicao["origem"]) or "desconhecido"
+        item = acumulado.setdefault(servidor, {"validas": 0, "rejeitadas": 0, "motivos": {}})
+        # Vários campos conflitantes continuam sendo uma única linha CSV recebida.
+        if rejeicao.get("_categoria") == "conflito":
+            item["validas"] = max(item["validas"] - 1, 0)
+        item["rejeitadas"] += 1
+        motivo = normalizar_motivo(rejeicao["motivo"])
+        item["motivos"][motivo] = item["motivos"].get(motivo, 0) + 1
+
+
+def atualizar_qualidade(s3, bucket, resumo, agora, acumulado, lotes, contado_ate):
+    """Soma esta execução ao datalake/qualidade.json: últimas execuções e contadores diários por servidor."""
+    atual = ler_json_ou_vazio(s3, bucket, ARQUIVO_QUALIDADE)
+    validas = sum(i["validas"] for i in acumulado.values())
+    rejeitadas = sum(i["rejeitadas"] for i in acumulado.values())
+    execucoes = [{"id": resumo["execucao"], "inicio": iso_z(agora), "duracao_s": resumo["duracao_s"],
+                  "lotes": lotes, "linhas_validas": validas, "linhas_rejeitadas": rejeitadas,
+                  "situacao": resumo["situacao"], "observacao": resumo["observacao"].strip("; ")}]
+    execucoes += atual.get("execucoes", [])
+
+    dias = atual.get("dias", {})
+    dia = dias.setdefault(agora.strftime("%Y-%m-%d"), {"linhas_recebidas": 0, "linhas_rejeitadas": 0, "servidores": {}})
+    dia["linhas_recebidas"] += validas + rejeitadas
+    dia["linhas_rejeitadas"] += rejeitadas
+    for servidor, item in acumulado.items():
+        saida = dia["servidores"].setdefault(servidor, {"linhas_recebidas": 0, "linhas_rejeitadas": 0, "motivos": {}})
+        saida["linhas_recebidas"] += item["validas"] + item["rejeitadas"]
+        saida["linhas_rejeitadas"] += item["rejeitadas"]
+        for motivo, quantidade in item["motivos"].items():
+            saida["motivos"][motivo] = saida["motivos"].get(motivo, 0) + quantidade
+    limite = (agora - timedelta(days=DIAS_QUALIDADE - 1)).strftime("%Y-%m-%d")
+
+    marcas = atual.get("contado_ate", {})
+    if not isinstance(marcas, dict):
+        marcas = {}
+    for empresa, (momento, chaves) in contado_ate.items():
+        em = momento.astimezone(timezone.utc).isoformat()
+        anterior = marcas.get(empresa, {})
+        if not isinstance(anterior, dict):
+            anterior = {}
+        if anterior.get("em") == em:   # mesmo segundo do último lote contado: soma as chaves
+            chaves = set(chaves) | set(anterior.get("chaves", []))
+        marcas[empresa] = {"em": em, "chaves": sorted(chaves)}
+    saida = {"atualizado_em": iso_z(agora), "execucoes": execucoes[:EXECUCOES_GUARDADAS],
+             "dias": {d: v for d, v in sorted(dias.items()) if d >= limite},
+             "contado_ate": marcas}   # por empresa: evita contar duas vezes um lote lido em duas execuções
+    gravar(s3, bucket, ARQUIVO_QUALIDADE, json.dumps(saida, ensure_ascii=False), "application/json")
+
+
+# ---------------------------------------------------------------- datalake/inventario.json
+def percorrer(s3, bucket, prefixo):
+    """Gera os objetos de um prefixo página a página, sem guardar tudo na memória."""
+    for pagina in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefixo):
+        yield from pagina.get("Contents", [])
+
+
+def inventario_vencido(s3, bucket, agora, minutos=INVENTARIO_MINUTOS):
+    gerado = ler_json_ou_vazio(s3, bucket, ARQUIVO_INVENTARIO).get("gerado_em")
+    if not gerado:
+        return True
+    try:
+        gerado = datetime.fromisoformat(gerado.replace("Z", "+00:00"))
+        if gerado.tzinfo is None:
+            return True
+    except (ValueError, TypeError, AttributeError):
+        return True
+    return agora - gerado >= timedelta(minutes=minutos - TOLERANCIA_INVENTARIO)
+
+
+def gerar_inventario(s3, bucket, agora):
+    """Mede o volume do bucket: por camada, por empresa, por servidor (só o Bronze) e o crescimento do Bronze por dia.
+
+    Cada empresa é percorrida em bronze/, silver/ e gold/. Ficam de fora silver/qualidade/ (relatórios
+    da própria ETL, não dados de cliente), estado/ e datalake/.
+    """
+    cronometro = time.monotonic()
+    _, pastas = listar(s3, bucket, "bronze/", "/")
+    empresas = sorted(p.split("/")[1] for p in pastas if re.fullmatch(r"bronze/\d+/", p))
+    camadas = {"bronze": 0, "silver": 0, "gold": 0}
+    por_empresa, por_servidor, por_dia = {}, {}, {}
+    limite = (agora - timedelta(days=DIAS_QUALIDADE - 1)).strftime("%Y-%m-%d")
+
+    for empresa in empresas:
+        total = por_empresa[empresa] = {"bronze": 0, "silver": 0, "gold": 0}
+        for camada in total:
+            for objeto in percorrer(s3, bucket, f"{camada}/{empresa}/"):
+                total[camada] += objeto["Size"]
+                if camada != "bronze":
+                    continue
+                servidor = servidor_do_caminho(objeto["Key"])
+                if servidor:
+                    por_servidor[servidor] = por_servidor.get(servidor, 0) + objeto["Size"]
+                dia = objeto["LastModified"].astimezone(timezone.utc).strftime("%Y-%m-%d")
+                if dia >= limite:
+                    por_dia[dia] = por_dia.get(dia, 0) + objeto["Size"]
+        for camada, bytes_ in total.items():
+            camadas[camada] += bytes_
+
+    gb = lambda bytes_: round(bytes_ / GB, 6)
+    dias = [(agora - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(DIAS_QUALIDADE - 1, -1, -1)]
+    inventario = {
+        "gerado_em": iso_z(agora),
+        "duracao_s": round(time.monotonic() - cronometro),
+        "camadas": {f"{c}_gb": gb(v) for c, v in camadas.items()},
+        "empresas": {e: {f"{c}_gb": gb(v) for c, v in t.items()} for e, t in por_empresa.items()},
+        "servidores_bronze_gb": {s: gb(v) for s, v in sorted(por_servidor.items(), key=lambda x: int(x[0]))},
+        "crescimento_bronze": [{"dia": d, "gb_adicionados": gb(por_dia.get(d, 0))} for d in dias],
+    }
+    gravar(s3, bucket, ARQUIVO_INVENTARIO, json.dumps(inventario, ensure_ascii=False), "application/json")
+    return inventario
+
+
 def executar(s3=None, bucket=None, event=None, agora=None):
     event = event or {}
     bucket = bucket or os.environ["S3_BUCKET"]
@@ -388,12 +592,28 @@ def executar(s3=None, bucket=None, event=None, agora=None):
               "linhas_rejeitadas": 0, "situacao": "concluida", "observacao": "", "empresas": {}}
     qualidade_por_empresa = {}
     houve_erro = False
+    # Contadores de qualidade.json desta execução (só empresas que terminaram sem erro).
+    acumulado, lotes_contados, contado_ate = {}, 0, {}
+    marcas = ler_json_ou_vazio(s3, bucket, ARQUIVO_QUALIDADE).get("contado_ate", {})
+    if not isinstance(marcas, dict):
+        marcas = {}
 
     for empresa, marcadores in lotes_novos(s3, bucket, ate, agora, dias_busca).items():
         qualidade = qualidade_por_empresa.setdefault(empresa, [])
         contagem = dict(arquivos=0, lidas=0, rejeitadas_tratamento=0, lotes=0)
+        marca = marcas.get(empresa)
+        contado = None
+        if isinstance(marca, dict) and marca.get("em"):
+            try:
+                momento = datetime.fromisoformat(marca["em"])
+                chaves = marca.get("chaves", [])
+                if momento.tzinfo is None or not isinstance(chaves, list) or not all(isinstance(c, str) for c in chaves):
+                    raise ValueError("Controle de contagem inválido")
+                contado = (momento, set(chaves))
+            except (ValueError, TypeError):
+                print("Controle de contagem inválido; os lotes disponíveis serão recontados.")
         try:
-            processar_empresa(s3, bucket, empresa, marcadores, janela, qualidade, contagem, agora)
+            processar_empresa(s3, bucket, empresa, marcadores, janela, qualidade, contagem, agora, contado)
             limpar_antigos(s3, bucket, empresa, agora, retencao)
             rejeitadas = len(qualidade)
             validas = max(contagem["lidas"] - contagem["rejeitadas_tratamento"], 0)
@@ -402,6 +622,10 @@ def executar(s3=None, bucket=None, event=None, agora=None):
             resumo["lotes"] += contagem["lotes"]
             resumo["linhas_validas"] += validas
             resumo["linhas_rejeitadas"] += rejeitadas
+            somar_empresa(acumulado, contagem, qualidade)
+            lotes_contados += contagem.get("lotes_contados", 0)
+            if contagem.get("contados_ate"):
+                contado_ate[empresa] = (contagem["contados_ate"], contagem["chaves_no_limite"])
         except Exception as erro:  # uma empresa com problema não impede as outras
             houve_erro = True
             resumo["situacao"] = "falhou"
@@ -413,11 +637,24 @@ def executar(s3=None, bucket=None, event=None, agora=None):
     gravar(s3, bucket, f"silver/qualidade/{execucao}/resumo.json",
            json.dumps(resumo, ensure_ascii=False), "application/json")
 
+    # Os arquivos de datalake/ são só para a dashboard: se falharem, a ETL segue e o erro vai para o log.
+    try:
+        atualizar_qualidade(s3, bucket, resumo, agora, acumulado, lotes_contados, contado_ate)
+    except Exception as erro:
+        print(f"Falha ao atualizar {ARQUIVO_QUALIDADE}: {type(erro).__name__}: {erro}")
+
     # Só avança o ponto de retomada se tudo deu certo; senão a próxima execução tenta de novo.
     if not houve_erro:
         gravar(s3, bucket, "estado/processamento.json",
                json.dumps({"ate": (agora - timedelta(seconds=MARGEM_SEGUNDOS)).isoformat()}), "application/json")
     print("Resumo:", json.dumps(resumo, ensure_ascii=False))
+
+    # O inventário é o último passo: percorre o bucket e é o trecho mais demorado. {"inventario": true} força.
+    try:
+        if event.get("inventario") or inventario_vencido(s3, bucket, agora):
+            gerar_inventario(s3, bucket, agora)
+    except Exception as erro:
+        print(f"Falha ao gerar {ARQUIVO_INVENTARIO}: {type(erro).__name__}: {erro}")
     return resumo
 
 
