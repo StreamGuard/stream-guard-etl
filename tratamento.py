@@ -19,6 +19,7 @@ METRICAS = {
     "taxa_escrita_disco": ("TAXA_ESCRITA_DISCO", "bytes/s"),
     "taxa_envio_rede": ("TAXA_ENVIO_REDE", "bytes/s"),
     "taxa_recebimento_rede": ("TAXA_RECEBIMENTO_REDE", "bytes/s"),
+    "perda_pacotes": ("PERDA_PACOTES", "%"),
     # Dados fixos da máquina (inventário), enviados junto de cada linha de métricas.
     "memoria_total": ("MEMORIA_TOTAL", "bytes"),
     "disco_total": ("DISCO_TOTAL", "bytes"),
@@ -120,7 +121,13 @@ def rejeitar(qualidade, origem, linha, motivo, dados, arquivo, campo=-1, categor
 def ler_bronze(arquivo, categoria, origem, qualidade, ordem, tamanho=TAMANHO_BLOCO):
     leitor = csv.DictReader(arquivo)
     esperados = CAMPOS_PROCESSOS if categoria == "processos" else ["servidor_id", "timestamp", *METRICAS]
-    if leitor.fieldnames is None or len(leitor.fieldnames) != len(esperados) or set(leitor.fieldnames) != set(esperados):
+    legado_sem_perda = (categoria == "metricas" and leitor.fieldnames is not None and
+                        set(leitor.fieldnames) == set(esperados) - {"perda_pacotes"} and
+                        len(leitor.fieldnames) == len(esperados) - 1)
+    cabecalho_atual = (leitor.fieldnames is not None and
+                       len(leitor.fieldnames) == len(esperados) and
+                       set(leitor.fieldnames) == set(esperados))
+    if not cabecalho_atual and not legado_sem_perda:
         rejeitar(qualidade, origem, 1, "Cabeçalho incompatível", "", ordem)
         return
     linhas, numeros = [], []
@@ -129,17 +136,19 @@ def ler_bronze(arquivo, categoria, origem, qualidade, ordem, tamanho=TAMANHO_BLO
             rejeitar(qualidade, origem, leitor.line_num, "Quantidade de campos diferente do cabeçalho",
                      json.dumps(linha, ensure_ascii=False), ordem)
             continue
+        if legado_sem_perda:
+            linha["perda_pacotes"] = ""
         linhas.append(linha)
         numeros.append(leitor.line_num)
         if len(linhas) >= tamanho:
-            quadro = pd.DataFrame.from_records(linhas, columns=leitor.fieldnames)
+            quadro = pd.DataFrame.from_records(linhas, columns=esperados)
             quadro["_linha"] = numeros
             quadro["_origem"] = origem
             quadro["_arquivo"] = ordem
             yield quadro
             linhas, numeros = [], []
     if linhas:
-        quadro = pd.DataFrame.from_records(linhas, columns=leitor.fieldnames)
+        quadro = pd.DataFrame.from_records(linhas, columns=esperados)
         quadro["_linha"] = numeros
         quadro["_origem"] = origem
         quadro["_arquivo"] = ordem
@@ -167,7 +176,7 @@ def motivo_invalido(categoria, linha):
                 if campo == "ram_disponivel":
                     validar_inteiro(texto, 0)
                 else:
-                    validar_numero(texto, campo in {"uso_cpu", "uso_ram", "uso_disco"})
+                    validar_numero(texto, campo in {"uso_cpu", "uso_ram", "uso_disco", "perda_pacotes"})
             if not mediu:
                 raise ValueError("Linha sem nenhuma medição")
     except (ValueError, KeyError, TypeError, OverflowError) as erro:
@@ -196,7 +205,7 @@ def transformar_quadro(brutos, categoria, qualidade):
             presente = brutos[campo].str.strip().ne("")
             mediu |= presente
             tratados[campo] = (converter_inteiros(brutos[campo], 0) if campo == "ram_disponivel"
-                               else converter_numeros(brutos[campo], campo in {"uso_cpu", "uso_ram", "uso_disco"}))
+                               else converter_numeros(brutos[campo], campo in {"uso_cpu", "uso_ram", "uso_disco", "perda_pacotes"}))
             validos &= ~presente | tratados[campo].notna()
         validos &= mediu
     for indice in brutos.index[~validos]:
