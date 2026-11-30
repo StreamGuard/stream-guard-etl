@@ -1,17 +1,17 @@
 """ETL do StreamGuard em uma única função Lambda.
 
 Fluxo, a cada execução (agendada a cada 5 minutos):
-    Bronze (lotes novos) -> Silver (um arquivo por empresa e dia) -> Gold (CSV + JSON por empresa)
+    Bronze (lotes novos, preservados) -> Silver JSON por empresa e dia -> Gold JSON por empresa
 
 Layout no bucket:
     bronze/<empresa>/monitoramento_v2_<id>/<lote>.csv
     bronze/<empresa>/processos_<id>/<lote>.csv
     bronze/<empresa>/lotes-concluidos/<AAAA-MM-DD>/<lote>.json     (marcador de lote completo)
-    silver/<empresa>/<dia>/metricas.csv, processos.csv
+    silver/<empresa>/<dia>/metricas.json, processos.json
     silver/qualidade/<execucao>/resumo.json                        (uma por execução)
-    silver/qualidade/<execucao>/<empresa>/rejeitados.csv           (só se houve rejeição)
+    silver/qualidade/<execucao>/<empresa>/rejeitados.json          (só se houve rejeição)
     gold/<empresa>/atual/...                                        (sobrescrita)
-    gold/<empresa>/historico/<dia>/...                              (5 min, um dia por pasta)
+    gold/<empresa>/historico/<dia>/*.json                           (5 min, um dia por pasta)
     estado/processamento.json                                       (ponto de retomada)
     datalake/qualidade.json                                         (a cada execução: rejeições e últimas execuções)
     datalake/inventario.json                                        (a cada hora: volume por camada, empresa e servidor)
@@ -82,21 +82,23 @@ def gravar(s3, bucket, chave, conteudo, tipo):
     s3.put_object(Bucket=bucket, Key=chave, Body=conteudo, ContentType=tipo)
 
 
-def gravar_csv_json(s3, bucket, base, quadro):
-    """Grava o mesmo quadro em CSV (fica no Data Lake) e em JSON (o Node lê este)."""
+def gravar_json(s3, bucket, base, quadro):
+    """Publica uma lista JSON para consumo pelas dashboards."""
     saida = quadro.copy()
-    gravar(s3, bucket, f"{base}.csv", saida.to_csv(index=False, lineterminator="\r\n"), "text/csv")
-    # servidor_id vai como texto no JSON: é o formato que as dashboards já usavam ao ler o CSV.
-    saida["servidor_id"] = saida["servidor_id"].astype(str)
+    if "servidor_id" in saida.columns:
+        saida["servidor_id"] = saida["servidor_id"].astype(str)
     gravar(s3, bucket, f"{base}.json", saida.to_json(orient="records", force_ascii=False), "application/json")
 
 
-def ler_csv_s3(s3, bucket, chave):
+def ler_json_s3(s3, bucket, chave):
     try:
         corpo = ler_bytes(s3, bucket, chave)
     except s3.exceptions.NoSuchKey:
         return None
-    return pd.read_csv(io.BytesIO(corpo), encoding="utf-8-sig")
+    registros = json.loads(corpo)
+    if not isinstance(registros, list):
+        raise ValueError(f"O arquivo {chave} não contém uma lista JSON.")
+    return pd.DataFrame.from_records(registros)
 
 
 def servidor_do_caminho(chave):
@@ -194,10 +196,10 @@ def tipar(quadro, categoria):
 # ---------------------------------------------------------------- Silver (empresa + dia)
 def atualizar_silver(s3, bucket, empresa, dia, categoria, novos, qualidade):
     """Junta as linhas novas ao arquivo do dia. Linha que já existe é ignorada (vale a primeira)."""
-    chave = f"silver/{empresa}/{dia}/{categoria}.csv"
+    chave = f"silver/{empresa}/{dia}/{categoria}.json"
     colunas = CAMPOS_METRICAS if categoria == "metricas" else CAMPOS_PROCESSOS
     chaves = CHAVES[categoria]
-    existente = ler_csv_s3(s3, bucket, chave)
+    existente = ler_json_s3(s3, bucket, chave)
     if existente is not None:
         existente = tipar(existente, categoria)
         ja_existe = pd.MultiIndex.from_frame(novos[chaves]).isin(pd.MultiIndex.from_frame(existente[chaves]))
@@ -208,7 +210,7 @@ def atualizar_silver(s3, bucket, empresa, dia, categoria, novos, qualidade):
     if not len(novos):
         return combinado
     combinado = combinado.sort_values(chaves, kind="stable")
-    gravar(s3, bucket, chave, combinado.to_csv(index=False, lineterminator="\r\n"), "text/csv")
+    gravar_json(s3, bucket, chave, combinado)
     return combinado
 
 
@@ -279,7 +281,7 @@ def ler_historico(s3, bucket, empresa, arquivo, dias, em_memoria):
     for dia in dias:
         quadro = em_memoria.get((dia, arquivo))
         if quadro is None:
-            quadro = ler_csv_s3(s3, bucket, f"gold/{empresa}/historico/{dia}/{arquivo}.csv")
+            quadro = ler_json_s3(s3, bucket, f"gold/{empresa}/historico/{dia}/{arquivo}.json")
         if quadro is not None and len(quadro):
             partes.append(quadro)
     return pd.concat(partes, ignore_index=True) if partes else pd.DataFrame()
@@ -293,11 +295,11 @@ def atualizar_gold(s3, bucket, empresa, dados_dia, janela, agora):
         if len(quadros["metricas"]):
             resumo = resumir_metricas(quadros["metricas"], janela)
             em_memoria[(dia, "resumo_metricas")] = resumo
-            gravar_csv_json(s3, bucket, f"{base}/resumo_metricas", resumo)
+            gravar_json(s3, bucket, f"{base}/resumo_metricas", resumo)
         if len(quadros["processos"]):
             resumo = resumir_processos(quadros["processos"], janela)
             em_memoria[(dia, "resumo_processos")] = resumo
-            gravar_csv_json(s3, bucket, f"{base}/resumo_processos", resumo)
+            gravar_json(s3, bucket, f"{base}/resumo_processos", resumo)
 
     # A pasta "atual" é refeita a partir do histórico (5 min), do dia mais novo para o mais antigo.
     _, pastas = listar(s3, bucket, f"gold/{empresa}/historico/", "/")
@@ -310,17 +312,17 @@ def atualizar_gold(s3, bucket, empresa, dados_dia, janela, agora):
     if metricas5.empty:
         metricas5 = resumir_metricas(pd.DataFrame(columns=CAMPOS_METRICAS), janela)
     base = f"gold/{empresa}/atual"
-    gravar_csv_json(s3, bucket, f"{base}/resumo_metricas",
-                    recortar(metricas5, HORAS_ATUAL_METRICAS, agora).sort_values(["servidor_id", "inicio_periodo", "tipo"]))
-    gravar_csv_json(s3, bucket, f"{base}/resumo_metricas_1h",
-                    reagrupar(recortar(metricas5, DIAS_RESUMO_1H * 24, agora), 60))
-    gravar_csv_json(s3, bucket, f"{base}/resumo_metricas_6h",
-                    reagrupar(recortar(metricas5, DIAS_RESUMO_6H * 24, agora), 360))
+    gravar_json(s3, bucket, f"{base}/resumo_metricas",
+                recortar(metricas5, HORAS_ATUAL_METRICAS, agora).sort_values(["servidor_id", "inicio_periodo", "tipo"]))
+    gravar_json(s3, bucket, f"{base}/resumo_metricas_1h",
+                reagrupar(recortar(metricas5, DIAS_RESUMO_1H * 24, agora), 60))
+    gravar_json(s3, bucket, f"{base}/resumo_metricas_6h",
+                reagrupar(recortar(metricas5, DIAS_RESUMO_6H * 24, agora), 360))
     processos = ler_historico(s3, bucket, empresa, "resumo_processos", dias, em_memoria)
     if processos.empty:
         processos = resumir_processos(pd.DataFrame(columns=CAMPOS_PROCESSOS), janela)
-    gravar_csv_json(s3, bucket, f"{base}/resumo_processos",
-                    recortar(processos, HORAS_ATUAL_PROCESSOS, agora).sort_values(["servidor_id", "inicio_periodo", "pid"]))
+    gravar_json(s3, bucket, f"{base}/resumo_processos",
+                recortar(processos, HORAS_ATUAL_PROCESSOS, agora).sort_values(["servidor_id", "inicio_periodo", "pid"]))
 
 
 # ---------------------------------------------------------------- limpeza
@@ -406,8 +408,9 @@ def gravar_rejeitados(s3, bucket, execucao, qualidade_por_empresa):
         relatorio = pd.DataFrame(qualidade, columns=[
             "origem", "linha", "motivo", "dados", "_arquivo", "_campo", "_categoria"])
         relatorio = relatorio.sort_values(["_arquivo", "linha", "_campo"], kind="stable")
-        texto = relatorio[["origem", "linha", "motivo", "dados"]].to_csv(index=False, lineterminator="\r\n")
-        gravar(s3, bucket, f"silver/qualidade/{execucao}/{empresa}/rejeitados.csv", texto, "text/csv")
+        registros = relatorio[["origem", "linha", "motivo", "dados"]].to_dict(orient="records")
+        gravar(s3, bucket, f"silver/qualidade/{execucao}/{empresa}/rejeitados.json",
+               json.dumps(registros, ensure_ascii=False, default=str), "application/json")
 
 
 # ---------------------------------------------------------------- datalake/qualidade.json

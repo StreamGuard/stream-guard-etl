@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 
 from tratamento import (
     CAMPOS_METRICAS, CAMPOS_PROCESSOS, TAMANHO_BLOCO,
-    deduplicar, exportar_csv, ler_bronze, transformar_quadro,
+    deduplicar, exportar_json, ler_bronze, transformar_quadro,
 )
 
 
@@ -100,10 +100,10 @@ def main(s3=None, bucket=None, tamanho_bloco=TAMANHO_BLOCO):
             for nome, quantidade in contadores.items():
                 contagem[nome] += quantidade
             if not saida.empty:
-                caminho = pasta / f"{categoria}.csv"
-                exportar_csv(saida, caminho, colunas)
-                chave = f"silver/atual/{categoria}.csv"
-                s3.upload_file(str(caminho), bucket, chave)
+                caminho = pasta / f"{categoria}.json"
+                exportar_json(saida, caminho, colunas)
+                chave = f"silver/atual/{categoria}.json"
+                s3.upload_file(str(caminho), bucket, chave, ExtraArgs={"ContentType": "application/json"})
                 print(f"Silver: {len(saida)} registros em {chave}")
             else:
                 print(f"Sem registros válidos de {categoria}; destino anterior não foi alterado.")
@@ -113,9 +113,10 @@ def main(s3=None, bucket=None, tamanho_bloco=TAMANHO_BLOCO):
             "origem", "linha", "motivo", "dados", "_arquivo", "_campo", "_categoria",
         ])
         relatorio = relatorio.sort_values(["_arquivo", "linha", "_campo"], kind="stable")
-        caminho = pasta / "rejeitados.csv"
-        exportar_csv(relatorio, caminho, ["origem", "linha", "motivo", "dados"])
-        s3.upload_file(str(caminho), bucket, f"silver/qualidade/{execucao}/rejeitados.csv")
+        caminho = pasta / "rejeitados.json"
+        exportar_json(relatorio, caminho, ["origem", "linha", "motivo", "dados"])
+        s3.upload_file(str(caminho), bucket, f"silver/qualidade/{execucao}/rejeitados.json",
+                       ExtraArgs={"ContentType": "application/json"})
     print("Resumo:", contagem)
 
 

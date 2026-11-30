@@ -10,9 +10,10 @@ A transformação utiliza Pandas/DataFrames para conversões, validações, dedu
 
 ## Componentes
 
-- `etl.py`: lê a Bronze, valida os registros, elimina duplicações, rejeita conflitos e publica a Silver e o relatório de qualidade.
-- `gerar-gold.py`: lê a Silver e produz dados detalhados e resumos por servidor e janela de tempo.
-- `tratamento.py`: contratos CSV, conversões e regras compartilhadas pelas duas camadas.
+- `etl.py`: lê os CSVs brutos da Bronze, valida os registros, elimina duplicações, rejeita conflitos e publica a Silver em JSON.
+- `gerar-gold.py`: lê a Silver em JSON e produz detalhes e resumos Gold em JSON.
+- `lambda_function.py`: processa os lotes por empresa da Bronze, mantém o histórico bruto e publica Silver/Gold em JSON.
+- `tratamento.py`: contratos de Bronze/Silver, conversões e regras compartilhadas pelas camadas.
 - `processar.sh`: executa Silver e Gold em sequência, com trava contra processamento simultâneo.
 - `instalar.sh`: prepara o ambiente Python e registra o serviço e o timer systemd.
 
@@ -59,9 +60,12 @@ A Bronze utiliza os prefixos `bronze/monitoramento_v2_<id>/` e `bronze/processos
 
 | Camada | Arquivos |
 |---|---|
-| `silver/atual/` | `metricas.csv`, `processos.csv` |
-| `gold/atual/` | `metricas_detalhadas.csv`, `resumo_metricas.csv`, `resumo_processos.csv` |
-| `silver/qualidade/<execucao>/` | `rejeitados.csv` |
+| Bronze | CSVs brutos do capturador, mantidos como histórico de entrada. |
+| `silver/atual/` (scripts locais) | `metricas.json`, `processos.json` |
+| `gold/atual/` (scripts locais) | `metricas_detalhadas.json`, `resumo_metricas.json`, `resumo_processos.json` |
+| `silver/<empresa>/<dia>/` (Lambda) | `metricas.json`, `processos.json` |
+| `gold/<empresa>/atual/` e `historico/<dia>/` (Lambda) | Resumos JSON por período. |
+| `silver/qualidade/<execucao>/` | `resumo.json` e `rejeitados.json` quando houver rejeição. |
 
 As identidades são `(servidor_id, timestamp, tipo)` para métricas e `(servidor_id, timestamp, pid)` para processos. Cópias idênticas são descartadas; conflitos excluem a identidade inteira da Silver, inclusive entre arquivos.
 
@@ -90,4 +94,4 @@ Consulte a execução com `sudo journalctl -u streamguard-etl.service -n 50 --no
 
 A leitura e a validação usam blocos de até 10.000 linhas. A comparação de identidades é global à execução, inclusive entre arquivos e blocos, e os registros tratados são mantidos em memória; dimensione a RAM conforme o volume da Bronze.
 
-A ETL relê toda a Bronze e publica arquivos sequencialmente. Silver sem registros válidos não substitui saídas anteriores; Gold exige ambos os CSVs Silver. A instalação, as permissões IAM e os consumidores dos arquivos precisam ser homologados na infraestrutura real.
+A Bronze mantém os CSVs originais para permitir reprocessamento. Silver e Gold são publicados somente como JSON. Os scripts locais e a Lambda usam layouts de entrada diferentes; na AWS, os marcadores por empresa da Lambda são o fluxo usado pelas dashboards. Silver sem registros válidos não substitui saídas anteriores. A instalação, as permissões IAM e os consumidores dos arquivos precisam ser homologados na infraestrutura real.

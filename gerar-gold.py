@@ -5,7 +5,7 @@ from pathlib import Path
 import boto3
 from dotenv import load_dotenv
 
-from tratamento import CAMPOS_METRICAS, TAMANHO_BLOCO, exportar_csv, ler_silver
+from tratamento import CAMPOS_METRICAS, TAMANHO_BLOCO, exportar_json, ler_silver
 
 
 def resumir_metricas(metricas):
@@ -54,10 +54,10 @@ def main(s3=None, bucket=None, janela=None, tamanho_bloco=TAMANHO_BLOCO):
 
     with tempfile.TemporaryDirectory() as temporario:
         pasta = Path(temporario)
-        for nome in ("metricas.csv", "processos.csv"):
+        for nome in ("metricas.json", "processos.json"):
             s3.download_file(bucket, f"silver/atual/{nome}", str(pasta / nome))
-        metricas, _ = ler_silver(pasta / "metricas.csv", "metricas", janela, tamanho_bloco)
-        processos, ignorados = ler_silver(pasta / "processos.csv", "processos", janela, tamanho_bloco)
+        metricas, _ = ler_silver(pasta / "metricas.json", "metricas", janela, tamanho_bloco)
+        processos, ignorados = ler_silver(pasta / "processos.json", "processos", janela, tamanho_bloco)
         if metricas.empty:
             raise ValueError("Silver sem métricas; a Gold anterior não será substituída.")
 
@@ -65,16 +65,16 @@ def main(s3=None, bucket=None, janela=None, tamanho_bloco=TAMANHO_BLOCO):
         resumo = resumir_metricas(metricas)
         resumo_processos = resumir_processos(processos)
         for quadro, nome in (
-            (detalhes, "metricas_detalhadas.csv"),
-            (resumo, "resumo_metricas.csv"),
-            (resumo_processos, "resumo_processos.csv"),
+            (detalhes, "metricas_detalhadas.json"),
+            (resumo, "resumo_metricas.json"),
+            (resumo_processos, "resumo_processos.json"),
         ):
-            exportar_csv(quadro, pasta / nome, list(quadro.columns))
+            exportar_json(quadro, pasta / nome, list(quadro.columns))
 
         # Todas as saídas são calculadas antes da primeira publicação.
-        for nome in ("metricas_detalhadas.csv", "resumo_metricas.csv", "resumo_processos.csv"):
+        for nome in ("metricas_detalhadas.json", "resumo_metricas.json", "resumo_processos.json"):
             chave = f"gold/atual/{nome}"
-            s3.upload_file(str(pasta / nome), bucket, chave)
+            s3.upload_file(str(pasta / nome), bucket, chave, ExtraArgs={"ContentType": "application/json"})
             print(f"Gold publicada: s3://{bucket}/{chave}")
         print(f"Janela: {janela} minutos")
         print(f"Medições: {len(metricas)}; processos: {len(processos)}; PID 0 excluídos: {ignorados}")

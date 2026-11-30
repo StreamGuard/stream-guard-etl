@@ -107,8 +107,14 @@ def json_dados(valores):
     )
 
 
-def exportar_csv(quadro, caminho, colunas):
-    quadro.to_csv(caminho, columns=colunas, index=False, encoding="utf-8", lineterminator="\r\n")
+def exportar_json(quadro, caminho, colunas):
+    saida = quadro[colunas].copy()
+    if "servidor_id" in saida.columns:
+        saida["servidor_id"] = saida["servidor_id"].astype(str)
+    Path(caminho).write_text(
+        saida.to_json(orient="records", force_ascii=False),
+        encoding="utf-8",
+    )
 
 
 def rejeitar(qualidade, origem, linha, motivo, dados, arquivo, campo=-1, categoria="invalido"):
@@ -273,47 +279,58 @@ def deduplicar(quadro, categoria, qualidade):
 def ler_silver(caminho, categoria, janela, tamanho=TAMANHO_BLOCO):
     colunas = CAMPOS_METRICAS if categoria == "metricas" else CAMPOS_PROCESSOS
     partes, ignorados = [], 0
-    try:
-        leitor = pd.read_csv(caminho, dtype=str, na_filter=False, chunksize=tamanho, encoding="utf-8-sig", engine="python")
-    except pd.errors.EmptyDataError as erro:
-        raise ValueError(f"Cabeçalho inesperado em {Path(caminho).name} da Silver.") from erro
-    with leitor:
-        for quadro in leitor:
-            if list(quadro.columns) != colunas:
-                raise ValueError(f"Cabeçalho inesperado em {Path(caminho).name} da Silver.")
-            if categoria == "processos":
-                quadro["pid"] = converter_inteiros(quadro["pid"])
-                if quadro["pid"].isna().any():
-                    raise ValueError("PID inválido na Silver.")
-                ociosos = quadro["pid"].eq(0)
-                ignorados += int(ociosos.sum())
-                quadro = quadro.loc[~ociosos].copy()
-            quadro["servidor_id"] = converter_inteiros(quadro["servidor_id"])
-            quadro["timestamp"] = converter_timestamps(quadro["timestamp"])
-            if categoria == "metricas":
-                quadro["valor"] = converter_numeros(quadro["valor"])
-                obrigatorias = ["servidor_id", "timestamp", "valor"]
-            else:
-                quadro["uso_cpu"] = converter_numeros(quadro["uso_cpu"])
-                quadro["ram_bytes"] = converter_inteiros(quadro["ram_bytes"], 0)
-                obrigatorias = ["servidor_id", "timestamp", "pid", "uso_cpu", "ram_bytes"]
-            if quadro[obrigatorias].isna().any(axis=None):
-                raise ValueError("Valor inválido na Silver; interrompendo a Gold.")
-            inteiros = ["servidor_id"] + (["pid", "ram_bytes"] if categoria == "processos" else [])
-            for campo in inteiros:
-                if ((quadro[campo] < -(2**63)) | (quadro[campo] > 2**63 - 1)).any():
-                    raise OverflowError("Inteiro da Silver fora do intervalo de 64 bits.")
-                quadro[campo] = quadro[campo].astype("int64")
-            campo_float = "valor" if categoria == "metricas" else "uso_cpu"
-            quadro.loc[quadro[campo_float].eq(0), campo_float] = 0.0
-            datas = pd.to_datetime(quadro["timestamp"], format=FORMATO_DATA, errors="coerce")
-            quadro["inicio_periodo"] = datas.dt.floor(f"{janela}min").dt.strftime(FORMATO_DATA)
-            for indice in quadro.index[datas.isna()]:
-                data = datetime.strptime(quadro.at[indice, "timestamp"], FORMATO_DATA)
-                quadro.at[indice, "inicio_periodo"] = data.replace(
-                    minute=(data.minute // janela) * janela, second=0
-                ).strftime(FORMATO_DATA)
-            partes.append(quadro)
+    if Path(caminho).suffix.lower() == ".json":
+        registros = json.loads(Path(caminho).read_text(encoding="utf-8"))
+        if not isinstance(registros, list):
+            raise ValueError(f"Formato inesperado em {Path(caminho).name} da Silver.")
+        quadros = (
+            pd.DataFrame.from_records(registros[inicio:inicio + tamanho])
+            for inicio in range(0, len(registros), tamanho)
+        )
+    else:
+        try:
+            leitor = pd.read_csv(caminho, dtype=str, na_filter=False, chunksize=tamanho,
+                                 encoding="utf-8-sig", engine="python")
+        except pd.errors.EmptyDataError as erro:
+            raise ValueError(f"Cabeçalho inesperado em {Path(caminho).name} da Silver.") from erro
+        quadros = leitor
+
+    for quadro in quadros:
+        if list(quadro.columns) != colunas:
+            raise ValueError(f"Cabeçalho inesperado em {Path(caminho).name} da Silver.")
+        if categoria == "processos":
+            quadro["pid"] = converter_inteiros(quadro["pid"])
+            if quadro["pid"].isna().any():
+                raise ValueError("PID inválido na Silver.")
+            ociosos = quadro["pid"].eq(0)
+            ignorados += int(ociosos.sum())
+            quadro = quadro.loc[~ociosos].copy()
+        quadro["servidor_id"] = converter_inteiros(quadro["servidor_id"])
+        quadro["timestamp"] = converter_timestamps(quadro["timestamp"])
+        if categoria == "metricas":
+            quadro["valor"] = converter_numeros(quadro["valor"])
+            obrigatorias = ["servidor_id", "timestamp", "valor"]
+        else:
+            quadro["uso_cpu"] = converter_numeros(quadro["uso_cpu"])
+            quadro["ram_bytes"] = converter_inteiros(quadro["ram_bytes"], 0)
+            obrigatorias = ["servidor_id", "timestamp", "pid", "uso_cpu", "ram_bytes"]
+        if quadro[obrigatorias].isna().any(axis=None):
+            raise ValueError("Valor inválido na Silver; interrompendo a Gold.")
+        inteiros = ["servidor_id"] + (["pid", "ram_bytes"] if categoria == "processos" else [])
+        for campo in inteiros:
+            if ((quadro[campo] < -(2**63)) | (quadro[campo] > 2**63 - 1)).any():
+                raise OverflowError("Inteiro da Silver fora do intervalo de 64 bits.")
+            quadro[campo] = quadro[campo].astype("int64")
+        campo_float = "valor" if categoria == "metricas" else "uso_cpu"
+        quadro.loc[quadro[campo_float].eq(0), campo_float] = 0.0
+        datas = pd.to_datetime(quadro["timestamp"], format=FORMATO_DATA, errors="coerce")
+        quadro["inicio_periodo"] = datas.dt.floor(f"{janela}min").dt.strftime(FORMATO_DATA)
+        for indice in quadro.index[datas.isna()]:
+            data = datetime.strptime(quadro.at[indice, "timestamp"], FORMATO_DATA)
+            quadro.at[indice, "inicio_periodo"] = data.replace(
+                minute=(data.minute // janela) * janela, second=0
+            ).strftime(FORMATO_DATA)
+        partes.append(quadro)
     dados = pd.concat(partes, ignore_index=True) if partes else pd.DataFrame(columns=[*colunas, "inicio_periodo"])
     if dados.duplicated(CHAVES[categoria]).any():
         raise ValueError("Identidade duplicada na Silver; interrompendo a Gold.")
