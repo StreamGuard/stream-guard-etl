@@ -15,7 +15,7 @@ A transformação utiliza Pandas/DataFrames para conversões, validações, dedu
 - `lambda_function.py`: processa os lotes por empresa da Bronze, mantém o histórico bruto e publica Silver/Gold em JSON.
 - `tratamento.py`: contratos de Bronze/Silver, conversões e regras compartilhadas pelas camadas.
 - `processar.sh`: executa Silver e Gold em sequência, com trava contra processamento simultâneo.
-- `instalar.sh`: prepara o ambiente Python e registra o serviço e o timer systemd.
+- `processar.sh`: coordena a execução local opcional de Silver e Gold.
 
 ## Instalação e configuração
 
@@ -73,22 +73,11 @@ Campos de métricas vazios representam ausência; zero continua válido. Linhas 
 
 Timestamps seguem `YYYY-MM-DD HH:MM:SS`, sem conversão de fuso. As unidades são `%`, `load`, `bytes` e `bytes/s`. As agregações separam servidores, métricas, unidades e janelas; CPU e RAM de processos não são somadas ao longo do tempo.
 
-## Agendamento na EC2
+## Execução em produção
 
-O instalador requer Ubuntu, systemd, Python com suporte a `venv` e permissão de instalação. Utilize um caminho sem espaços, barras invertidas ou `%`.
+O tratamento de produção é executado exclusivamente pela AWS Lambda, acionada pelo EventBridge a cada cinco minutos. O provisionador do repositório `streamguard-infraestrutura` empacota `lambda_function.py` e `tratamento.py` e atualiza a função. Este repositório não instala timer `systemd` na EC2.
 
-Para conferir a configuração sem instalar serviços ou acessar a AWS:
-
-```bash
-bash instalar.sh --verificar
-bash instalar.sh --validar-config
-```
-
-A primeira opção exibe as unidades planejadas; a segunda valida o `.env`. `PYTHON_ETL` seleciona o Python do instalador; o padrão é `python3`.
-
-`bash instalar.sh` instala as dependências e registra `streamguard-etl.service` e `streamguard-etl.timer`, executados pelo usuário da instalação. O serviço utiliza este repositório como diretório de trabalho. O timer usa `OnBootSec=2min` e `OnUnitInactiveSec=5min`.
-
-Consulte a execução com `sudo journalctl -u streamguard-etl.service -n 50 --no-pager`. A instalação conjunta de API/MySQL é coordenada pelo instalador da captura, com os três repositórios lado a lado.
+Os scripts `etl.py`, `gerar-gold.py` e `processar.sh` permanecem disponíveis para desenvolvimento, análise ou processamento manual autorizado; eles não fazem parte do fluxo automático da EC2.
 
 ## Limitações
 
