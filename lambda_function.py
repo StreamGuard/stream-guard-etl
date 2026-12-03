@@ -196,7 +196,8 @@ def tipar(quadro, categoria):
 # ---------------------------------------------------------------- Silver (empresa + dia)
 def atualizar_silver(s3, bucket, empresa, dia, categoria, novos, qualidade):
     """Junta as linhas novas ao arquivo do dia. Linha que já existe é ignorada (vale a primeira)."""
-    chave = f"silver/{empresa}/{dia}/{categoria}.json"
+    base = f"silver/{empresa}/{dia}/{categoria}"
+    chave = f"{base}.json"
     colunas = CAMPOS_METRICAS if categoria == "metricas" else CAMPOS_PROCESSOS
     chaves = CHAVES[categoria]
     existente = ler_json_s3(s3, bucket, chave)
@@ -210,7 +211,7 @@ def atualizar_silver(s3, bucket, empresa, dia, categoria, novos, qualidade):
     if not len(novos):
         return combinado
     combinado = combinado.sort_values(chaves, kind="stable")
-    gravar_json(s3, bucket, chave, combinado)
+    gravar_json(s3, bucket, base, combinado)
     return combinado
 
 
